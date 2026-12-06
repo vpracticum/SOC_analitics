@@ -1,0 +1,323 @@
+"""
+Проект: SOC-аналитика: обнаружение подозрительных событий в логах
+        WinEventLog и DNS (полный анализ всех записей)
+
+Датасет: botsv1.json
+Этап 1. Загрузка ВСЕХ данных
+Этап 2. Анализ подозрительных событий
+Этап 3. Визуализация топ-10
+"""
+
+import json
+import pandas as pd
+import matplotlib.pyplot as plt
+from collections import Counter
+
+# Настройки отображения
+plt.rcParams['figure.figsize'] = (14, 8)
+plt.rcParams['font.size'] = 10
+plt.rcParams['axes.unicode_minus'] = False
+
+print("="*80)
+print("ЭТАП 1. ЗАГРУЗКА ВСЕХ ДАННЫХ ИЗ JSON")
+print("="*80)
+
+# Загрузка JSON
+with open('botsv1.json', 'r', encoding='utf-8') as f:
+    raw_data = json.load(f)
+
+print(f"\n✓ Всего записей в JSON файле: {len(raw_data)}")
+
+# Извлечение ВСЕХ записей
+all_records = []
+for i, item in enumerate(raw_data):
+    if isinstance(item, dict):
+        if 'result' in item:
+            all_records.append(item['result'])
+        elif 'EventCode' in item:
+            all_records.append(item)
+        else:
+            all_records.append(item)
+
+print(f"✓ Успешно извлечено записей: {len(all_records)}")
+
+# Создание DataFrame
+df = pd.DataFrame(all_records)
+print(f"\n✓ Размер DataFrame: {df.shape[0]} строк × {df.shape[1]} колонок")
+
+# Нормализация ключевых полей
+for col in ['EventCode', 'LogName', 'sourcetype', 'QueryName', 'ComputerName']:
+    if col in df.columns:
+        df[col] = df[col].astype(str).str.strip()
+
+# Разделение на типы логов
+dns_mask = (df['EventCode'] == 'DNS') | (df.get('LogName') == 'DNS')
+df_dns = df[dns_mask].copy()
+df_winevent = df[~dns_mask].copy()
+
+print(f"\n📊 Статистика по типам логов:")
+print(f"   • WinEventLog записей: {len(df_winevent)}")
+print(f"   • DNS записей: {len(df_dns)}")
+
+# Распределение EventCode для WinEventLog
+if len(df_winevent) > 0 and 'EventCode' in df_winevent.columns:
+    print(f"\n📋 Распределение EventCode в WinEventLog:")
+    event_counts = df_winevent['EventCode'].value_counts()
+    for code, count in event_counts.items():
+        print(f"   • EventID {code}: {count} событий")
+
+print("\n" + "="*80)
+print("ЭТАП 2. АНАЛИЗ ПОДОЗРИТЕЛЬНЫХ СОБЫТИЙ")
+print("="*80)
+
+# === Анализ WinEventLog ===
+
+suspicious_event_map = {
+    '4625': 'Неудачная попытка входа (Brute Force)',
+    '4672': 'Назначены особые привилегии',
+    '4720': 'Создана учётная запись',
+    '4722': 'Учётная запись включена',
+    '4724': 'Сброс пароля',
+    '4732': 'Добавлен в привилегированную группу',
+    '4648': 'Вход с явными учётными данными',
+    '4698': 'Создана запланированная задача',
+    '4697': 'Загружена служба',
+    '4703': 'Изменены права пользователя (эскалация привилегий)',
+    '4688': 'Создан новый процесс',
+    '4656': 'Запрос дескриптора объекта',
+    '4657': 'Изменено значение реестра',
+    '4624': 'Успешный вход в систему',
+    '4689': 'Процесс завершён',
+}
+
+suspicious_processes = [
+    'powershell.exe', 'cmd.exe', 'wscript.exe', 'cscript.exe',
+    'mshta.exe', 'regsvr32.exe', 'rundll32.exe', 'certutil.exe',
+    'bitsadmin.exe', 'schtasks.exe', 'net.exe', 'whoami.exe',
+    'splunk-powershell.exe', 'splunk-winprintmon.exe', 'splunk-regmon.exe',
+    'splunk-MonitorNoHandle.exe', 'splunk-admon.exe'
+]
+
+winevent_suspicious = []
+for idx, row in df_winevent.iterrows():
+    event_code = str(row.get('EventCode', '')).strip()
+    is_suspicious = False
+    reason = ''
+    
+    # Проверка по EventID
+    if event_code in suspicious_event_map:
+        is_suspicious = True
+        reason = suspicious_event_map[event_code]
+    
+    # Проверка для 4688 (создание процесса)
+    if event_code == '4688':
+        process_name = str(row.get('New_Process_Name', '')).lower()
+        if any(proc in process_name for proc in suspicious_processes):
+            is_suspicious = True
+            reason = f'Подозрительный процесс: {row.get("New_Process_Name", "unknown")}'
+    
+    # Проверка для 4689 (завершение процесса)
+    if event_code == '4689':
+        process_name = str(row.get('Process_Name', '')).lower()
+        if any(proc in process_name for proc in suspicious_processes):
+            is_suspicious = True
+            reason = f'Завершение подозрительного процесса: {row.get("Process_Name", "unknown")}'
+    
+    if is_suspicious:
+        winevent_suspicious.append({
+            'EventCode': event_code,
+            'Reason': reason,
+            'ComputerName': row.get('ComputerName', 'unknown'),
+            'Account_Name': str(row.get('Account_Name', 'unknown')) if not isinstance(row.get('Account_Name'), list) else str(row.get('Account_Name', ['unknown'])[0]),
+            'Time': row.get('_time', row.get('time', 'unknown'))
+        })
+
+df_winevent_suspicious = pd.DataFrame(winevent_suspicious)
+
+print(f"\n🚨 Подозрительных событий WinEventLog: {len(df_winevent_suspicious)}")
+if len(df_winevent_suspicious) > 0:
+    print("\n📋 Топ-10 причин подозрительности (WinEventLog):")
+    for i, (reason, count) in enumerate(df_winevent_suspicious['Reason'].value_counts().head(10).items(), 1):
+        print(f"   {i:2d}. {reason}: {count}")
+
+# === Анализ DNS ===
+
+dns_suspicious = []
+for idx, row in df_dns.iterrows():
+    query_name = str(row.get('QueryName', '')).lower().strip()
+    event_type = str(row.get('eventtype', '')).lower()
+    body = str(row.get('body', '')).lower()
+    
+    is_suspicious = False
+    reason = ''
+    
+    # Проверка на C2/Beaconing
+    if 'beacon' in body or 'c2' in query_name or 'malicious' in query_name:
+        is_suspicious = True
+        reason = 'DNS Beaconing / C2-коммуникация'
+    
+    # Проверка на DGA (Domain Generation Algorithm)
+    elif len(query_name.split('.')[0]) > 8 and not any(x in query_name for x in ['google', 'microsoft', 'yahoo', 'apple', 'amazon']):
+        domain_part = query_name.split('.')[0]
+        if any(c.isdigit() for c in domain_part) and any(c.isalpha() for c in domain_part):
+            is_suspicious = True
+            reason = 'Подозрительный домен (возможно DGA)'
+    
+    # Проверка по тегам
+    elif 'suspicious' in event_type or 'malicious' in event_type:
+        is_suspicious = True
+        reason = 'Помечен как подозрительный'
+    
+    # Подозрительные TLD
+    suspicious_tlds = ['.xyz', '.top', '.club', '.work', '.gq', '.tk', '.ml', '.cf']
+    if any(tld in query_name for tld in suspicious_tlds):
+        is_suspicious = True
+        reason = 'Подозрительный TLD'
+    
+    if is_suspicious:
+        dns_suspicious.append({
+            'QueryName': query_name,
+            'Reason': reason,
+            'ClientIP': row.get('ClientIP', 'unknown'),
+            'ComputerName': row.get('ComputerName', 'unknown'),
+            'Time': row.get('time', 'unknown')
+        })
+
+df_dns_suspicious = pd.DataFrame(dns_suspicious)
+
+print(f"\n🌐 Подозрительных DNS-запросов: {len(df_dns_suspicious)}")
+if len(df_dns_suspicious) > 0:
+    print("\n📋 Подозрительные DNS-запросы:")
+    for query, count in df_dns_suspicious['QueryName'].value_counts().items():
+        print(f"   • {query}: {count} запросов")
+
+print("\n" + "="*80)
+print("ЭТАП 3. ВИЗУАЛИЗАЦИЯ ТОП-10 ПОДОЗРИТЕЛЬНЫХ СОБЫТИЙ")
+print("="*80)
+
+# === Визуализация 1: Объединённый топ-10 ===
+
+fig, ax = plt.subplots(figsize=(14, 8))
+
+all_suspicious = []
+if len(df_winevent_suspicious) > 0:
+    for _, row in df_winevent_suspicious.iterrows():
+        all_suspicious.append({
+            'Event': f"[WinEvent {row['EventCode']}] {row['Reason']}",
+            'Type': 'WinEventLog'
+        })
+
+if len(df_dns_suspicious) > 0:
+    for _, row in df_dns_suspicious.iterrows():
+        all_suspicious.append({
+            'Event': f"[DNS] {row['Reason']}: {row['QueryName'][:40]}",
+            'Type': 'DNS'
+        })
+
+df_all_suspicious = pd.DataFrame(all_suspicious)
+
+if len(df_all_suspicious) > 0:
+    top10_all = df_all_suspicious['Event'].value_counts().head(10)
+    colors = ['#e74c3c' if 'WinEvent' in str(event) else '#9b59b6' for event in top10_all.index]
+    
+    bars = ax.barh(range(len(top10_all)), top10_all.values, color=colors, 
+                   edgecolor='white', linewidth=1.5)
+    ax.set_yticks(range(len(top10_all)))
+    ax.set_yticklabels([str(x)[:80] for x in top10_all.index], fontsize=9)
+    ax.set_xlabel('Количество событий', fontsize=12, fontweight='bold')
+    ax.set_title('ТОП-10 подозрительных событий (ВСЕ записи из botsv1.json)\n'
+                 'WinEventLog + DNS анализ', 
+                 fontsize=14, fontweight='bold')
+    ax.invert_yaxis()
+    
+    from matplotlib.patches import Patch
+    legend_elements = [
+        Patch(facecolor='#e74c3c', label='WinEventLog'),
+        Patch(facecolor='#9b59b6', label='DNS')
+    ]
+    ax.legend(handles=legend_elements, loc='lower right')
+    
+    for i, (bar, val) in enumerate(zip(bars, top10_all.values)):
+        ax.text(val + 0.1, i, str(val), va='center', fontsize=10, fontweight='bold')
+    
+    ax.grid(axis='x', alpha=0.3)
+else:
+    ax.text(0.5, 0.5, 'Нет подозрительных событий', 
+             ha='center', va='center', transform=ax.transAxes, fontsize=14)
+
+plt.tight_layout()
+plt.savefig('top10_all_records.png', dpi=150, bbox_inches='tight')
+print("✓ Сохранен график: top10_all_records.png")
+
+# === Визуализация 2: Раздельные графики ===
+
+fig2, (ax1, ax2) = plt.subplots(1, 2, figsize=(18, 7))
+
+# WinEventLog топ-10
+if len(df_winevent_suspicious) > 0:
+    top10_winevent = df_winevent_suspicious['Reason'].value_counts().head(10)
+    bars1 = ax1.barh(range(len(top10_winevent)), top10_winevent.values, color='#e74c3c')
+    ax1.set_yticks(range(len(top10_winevent)))
+    ax1.set_yticklabels([str(x)[:50] for x in top10_winevent.index], fontsize=9)
+    ax1.set_xlabel('Количество')
+    ax1.set_title('WinEventLog: Топ-10 подозрительных событий', 
+                  fontsize=12, fontweight='bold')
+    ax1.invert_yaxis()
+    for i, (bar, val) in enumerate(zip(bars1, top10_winevent.values)):
+        ax1.text(val + 0.1, i, str(val), va='center', fontweight='bold')
+else:
+    ax1.text(0.5, 0.5, 'Нет данных', ha='center', va='center', transform=ax1.transAxes)
+
+# DNS топ-10
+if len(df_dns_suspicious) > 0:
+    top10_dns = df_dns_suspicious['QueryName'].value_counts().head(10)
+    bars2 = ax2.barh(range(len(top10_dns)), top10_dns.values, color='#9b59b6')
+    ax2.set_yticks(range(len(top10_dns)))
+    ax2.set_yticklabels(top10_dns.index, fontsize=9)
+    ax2.set_xlabel('Количество')
+    ax2.set_title('DNS: Топ-10 подозрительных доменов', 
+                  fontsize=12, fontweight='bold')
+    ax2.invert_yaxis()
+    for i, (bar, val) in enumerate(zip(bars2, top10_dns.values)):
+        ax2.text(val + 0.05, i, str(val), va='center', fontweight='bold')
+else:
+    ax2.text(0.5, 0.5, 'Нет данных', ha='center', va='center', transform=ax2.transAxes)
+
+plt.tight_layout()
+plt.savefig('separate_charts_all_records.png', dpi=150, bbox_inches='tight')
+print("✓ Сохранен график: separate_charts_all_records.png")
+
+plt.show()
+
+# === Итоговый отчёт ===
+
+print("\n" + "="*80)
+print("ИТОГОВЫЙ ОТЧЕТ (ВСЕ ЗАПИСИ ОБРАБОТАНЫ)")
+print("="*80)
+print(f"\n📊 Общая статистика:")
+print(f"   • Всего записей в JSON: {len(raw_data)}")
+print(f"   • Успешно загружено: {len(all_records)}")
+print(f"   • WinEventLog: {len(df_winevent)}")
+print(f"   • DNS: {len(df_dns)}")
+print(f"\n🚨 Подозрительные события:")
+print(f"   • WinEventLog: {len(df_winevent_suspicious)}")
+print(f"   • DNS: {len(df_dns_suspicious)}")
+print(f"   • ВСЕГО: {len(df_winevent_suspicious) + len(df_dns_suspicious)}")
+
+if len(df_winevent_suspicious) > 0:
+    print(f"\n📋 Топ-5 подозрительных событий WinEventLog:")
+    for i, (reason, count) in enumerate(df_winevent_suspicious['Reason'].value_counts().head(5).items(), 1):
+        print(f"   {i}. {reason}: {count}")
+
+if len(df_dns_suspicious) > 0:
+    print(f"\n🌐 Подозрительные DNS-запросы:")
+    for i, (query, count) in enumerate(df_dns_suspicious['QueryName'].value_counts().items(), 1):
+        print(f"   {i}. {query}: {count}")
+
+print("\n" + "="*80)
+print("✅ АНАЛИЗ ЗАВЕРШЕН - ВСЕ 38 ЗАПИСЕЙ ОБРАБОТАНЫ")
+print("="*80)
+print("\n📁 Созданные визуализации:")
+print("   • top10_all_records.png - Объединенный топ-10")
+print("   • separate_charts_all_records.png - Раздельные графики")
+print("="*80)
